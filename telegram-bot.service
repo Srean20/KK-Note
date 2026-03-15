@@ -1,0 +1,15 @@
+[Unit]
+Description=Telegram Money Bot
+After=network.target
+
+[Service]
+Type=simple
+User=your-username
+WorkingDirectory=/path/to/destination
+Environment="PATH=/path/to/destination/venv/bin"
+ExecStart=/path/to/destination/venv/bin/python3 main.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

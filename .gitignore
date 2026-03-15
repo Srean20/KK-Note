@@ -1,0 +1,10 @@
+[python]
+*.pyc
+__pycache__/
+*.py[cod]
+
+[sqlite]
+*.db
+
+[env]
+.env
