@@ -16,7 +16,7 @@ from sqlalchemy import and_
 load_dotenv()
 
 # Bot Token - Replace with your actual token from @BotFather
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+BOT_TOKEN = "8516895269:AAFetwElLfa1XQ44pBFuG9HU2ZBBDnh9lAA"
 
 # Exchange rate (1 USD = KHR)
 EXCHANGE_RATE = 4000
@@ -29,7 +29,34 @@ PRICE_PER_MONTH_KHR = 20000
 GROUP_CHAT_ID = None
 
 # Admin user IDs (who can approve payments)
-ADMIN_IDS = [123456789]  # Replace with your Telegram user ID
+ADMIN_IDS = [898755186]  # Replace with your Telegram user ID
+
+
+def set_user_premium(user_id: int, months: int) -> datetime:
+    """Set user premium status for specified months"""
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == user_id).first()
+        if user:
+            user.is_premium = True
+            # Calculate expiry from now
+            expiry = datetime.utcnow() + timedelta(days=months * 30)
+            user.premium_expires = expiry
+            db.commit()
+            return expiry
+        return None
+    finally:
+        db.close()
+
+
+def get_user_by_username(username: str):
+    """Get user by username"""
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.username == username).first()
+        return user
+    finally:
+        db.close()
 
 
 def get_or_create_user(telegram_id: str, username: str = None):
@@ -79,7 +106,8 @@ def add_payment(user_id: int, amount: float, currency: str, months: int):
         )
         db.add(payment)
         db.commit()
-        return payment
+        payment_id = payment.id  # Get ID before closing session
+        return payment_id
     finally:
         db.close()
 
@@ -470,15 +498,19 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "  • 50000 រៀល\n"
         "  • $50 ថ្លៃបាយ\n"
         "  • 10000៛ ប្រាក់ខែ\n\n"
-        "📊 ពាក្យបញ្ជា:\n"
+        "📊 ពាក្យបញ្ជាសម្រាប់អ្នកប្រើ:\n"
         "  • /start - ចាប់ផ្តើមប្រើប្រាស់\n"
         "  • /pay - បង់ប្រាក់ប្រចាំខែ\n"
         "  • /status - ពិនិត្យសិទ្ធិប្រើប្រាស់\n"
-        "  • /sum - បូកលុយតាមរយៈពេល (1,3,7,15 ថ្ងៃ, 1ខែ)\n"
+        "  • /sum - បូកលុយតាមរយៈពេល\n"
         "  • /total - មើលលុយសរុបរបស់អ្នក\n"
         "  • /grouptotal - មើលលុយសរុបក្នុងក្រុម\n"
         "  • /clear - លុបទិន្នន័យលុយទាំងអស់\n"
         "  • /help - បង្ហាញជំនួយ\n\n"
+        "🔧 ពាក្យបញ្ជាសម្រាប់ Admin:\n"
+        "  • /setpremium <username> <months> - កំណត់សិទ្ធិ Premium\n"
+        "  • /payments - មើលការទូទាត់រង់ចាំ\n"
+        "  • /approve <id> - អនុម័តការទូទាត់\n\n"
         "💱 រូបិយប័ណ្ណ: USD (ដុល្លារ) និង KHR (រៀល)\n\n"
         f"💳 តម្លៃសេវា: ${PRICE_PER_MONTH_USD}/ខែ ឬ {PRICE_PER_MONTH_KHR:,}៛/ខែ"
     )
@@ -536,15 +568,15 @@ async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle payment selection callback"""
     query = update.callback_query
     await query.answer()
-    
+
     user = update.effective_user
     db_user = get_or_create_user(user.id, user.username)
-    
+
     data = query.data  # e.g., "pay_3_usd"
     parts = data.split("_")
     months = int(parts[1])
     currency = parts[2].upper()
-    
+
     # Calculate price
     if currency == "USD":
         amount = months * PRICE_PER_MONTH_USD
@@ -552,20 +584,21 @@ async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         amount = months * PRICE_PER_MONTH_KHR
         currency_symbol = "៛"
-    
+
     # Create payment record
-    payment = add_payment(db_user.id, amount, currency, months)
-    
-    # Get admin username for payment
-    admin_username = "Admin"
-    
+    try:
+        payment_id = add_payment(db_user.id, amount, currency, months)
+    except Exception as e:
+        await query.edit_message_text(f"❌ មានកំហុស: {str(e)}")
+        return
+
     await query.edit_message_text(
         f"💳 ការទូទាត់របស់អ្នក\n\n"
         f"📦 កញ្ចប់: {months} ខែ\n"
         f"💰 ចំនួនទឹកប្រាក់: {currency_symbol}{amount:,.2f}\n"
-        f"🆔 ID: #{payment.id}\n\n"
-        f"សូមផ្ញើរូបស្លីប ឬលេខប្រតិបត្តិការមក @{admin_username}\n\n"
-        f"បន្ទាប់ពី Admin អនុម័ត គណនីរបស់អ្នកនឹងត្រូវបានបើកសិទ្ធិ។"
+        f"🆔 ID: #{payment_id}\n\n"
+        f"សូមផ្ញើរូបបង់ប្រាក់មក Admin ដើម្បីអនុម័ត t.me/kimsrean20\n\n"
+        f"លីងសម្រាប់បង់ប្រាក់៖ \nhttps://link.payway.com.kh/ABAPAYJk424734y"
     )
 
 
@@ -630,21 +663,21 @@ async def payments_list_command(update: Update, context: ContextTypes.DEFAULT_TY
 async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /approve command - Approve payment (Admin only)"""
     user = update.effective_user
-    
+
     # Check if admin
     if user.id not in ADMIN_IDS:
         await update.message.reply_text("⛔ អ្នកមិនមានសិទ្ធិប្រើពាក្យបញ្ជានេះទេ។")
         return
-    
+
     if not context.args or not context.args[0].isdigit():
         await update.message.reply_text("ប្រើ: /approve <payment_id>\nឧទាហរណ៍: /approve 123")
         return
-    
+
     payment_id = int(context.args[0])
-    
+
     if approve_payment(payment_id, user.id):
         await update.message.reply_text(f"✅ បានអនុម័តការទូទាត់ #{payment_id} រួចរាល់។")
-        
+
         # Notify user
         db = SessionLocal()
         try:
@@ -665,6 +698,65 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             db.close()
     else:
         await update.message.reply_text(f"❌ មិនមានការទូទាត់ #{payment_id} ទេ។")
+
+
+async def setpremium_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /setpremium command - Set premium for user (Admin only)"""
+    user = update.effective_user
+
+    # Check if admin
+    if user.id not in ADMIN_IDS:
+        await update.message.reply_text("⛔ អ្នកមិនមានសិទ្ធិប្រើពាក្យបញ្ជានេះទេ។")
+        return
+
+    if not context.args or len(context.args) < 2:
+        await update.message.reply_text(
+            "ប្រើ: /setpremium <username> <months>\n"
+            "ឧទាហរណ៍: /setpremium kim123 3"
+        )
+        return
+
+    username = context.args[0].lstrip('@')
+    try:
+        months = int(context.args[1])
+    except ValueError:
+        await update.message.reply_text("ចំនួនខែត្រូវតែជាលេខ។")
+        return
+
+    # Find user
+    target_user = get_user_by_username(username)
+
+    if not target_user:
+        # Try by telegram_id if not found by username
+        try:
+            target_user = get_or_create_user(context.args[0], username)
+        except:
+            await update.message.reply_text(f"❌ មិនមានអ្នកប្រើឈ្មោះ @{username} ទេ។")
+            return
+
+    # Set premium
+    expiry = set_user_premium(target_user.id, months)
+
+    if expiry:
+        await update.message.reply_text(
+            f"✅ បានកំណត់សិទ្ធិ Premium ជូន @{username} រួចរាល់!\n\n"
+            f"📦 រយៈពេល: {months} ខែ\n"
+            f"📅 ផុតកំណត់: {expiry.strftime('%d/%m/%Y %H:%M')}"
+        )
+
+        # Notify user
+        try:
+            await context.bot.send_message(
+                chat_id=target_user.telegram_id,
+                text=f"🎉 អ្នកត្រូវបានផ្តល់សិទ្ធិ Premium!\n\n"
+                     f"📦 រយៈពេល: {months} ខែ\n"
+                     f"📅 ផុតកំណត់: {expiry.strftime('%d/%m/%Y %H:%M')}\n\n"
+                     f"ប្រើ /status ដើម្បីពិនិត្យសិទ្ធិ។"
+            )
+        except:
+            pass
+    else:
+        await update.message.reply_text("❌ មិនអាចកំណត់សិទ្ធិបានទេ។")
 
 
 async def daily_summary(context: ContextTypes.DEFAULT_TYPE):
@@ -723,6 +815,7 @@ async def async_main():
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("payments", payments_list_command))
     app.add_handler(CommandHandler("approve", approve_command))
+    app.add_handler(CommandHandler("setpremium", setpremium_command))
     app.add_handler(CommandHandler("sum", sum_command))
     app.add_handler(CommandHandler("total", total_command))
     app.add_handler(CommandHandler("grouptotal", group_total_command))
