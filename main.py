@@ -8,7 +8,7 @@ from telegram.ext import (
     ContextTypes, CallbackQueryHandler
 )
 from database import init_db, SessionLocal
-from models import User, Transaction
+from models import User, Transaction, Payment
 from datetime import datetime, timedelta
 from sqlalchemy import and_
 
@@ -21,8 +21,15 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 # Exchange rate (1 USD = KHR)
 EXCHANGE_RATE = 4000
 
+# Subscription prices
+PRICE_PER_MONTH_USD = 5.0
+PRICE_PER_MONTH_KHR = 20000
+
 # Store group chat ID for daily summary
 GROUP_CHAT_ID = None
+
+# Admin user IDs (who can approve payments)
+ADMIN_IDS = [123456789]  # Replace with your Telegram user ID
 
 
 def get_or_create_user(telegram_id: str, username: str = None):
@@ -35,6 +42,81 @@ def get_or_create_user(telegram_id: str, username: str = None):
             db.commit()
             db.refresh(user)
         return user
+    finally:
+        db.close()
+
+
+def check_premium_status(user_id: int) -> bool:
+    """Check if user has active premium subscription"""
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == user_id).first()
+        if not user:
+            return False
+        if user.is_premium and user.premium_expires:
+            if user.premium_expires > datetime.utcnow():
+                return True
+            else:
+                # Premium expired
+                user.is_premium = False
+                db.commit()
+                return False
+        return False
+    finally:
+        db.close()
+
+
+def add_payment(user_id: int, amount: float, currency: str, months: int):
+    """Add a payment request"""
+    db = SessionLocal()
+    try:
+        payment = Payment(
+            user_id=user_id,
+            amount=amount,
+            currency=currency,
+            months=months,
+            status="pending"
+        )
+        db.add(payment)
+        db.commit()
+        return payment
+    finally:
+        db.close()
+
+
+def approve_payment(payment_id: int, admin_id: int) -> bool:
+    """Approve a payment and activate premium"""
+    db = SessionLocal()
+    try:
+        payment = db.query(Payment).filter(Payment.id == payment_id).first()
+        if not payment:
+            return False
+        
+        payment.status = "approved"
+        
+        # Update user premium status
+        user = db.query(User).filter(User.id == payment.user_id).first()
+        if user:
+            user.is_premium = True
+            if user.premium_expires and user.premium_expires > datetime.utcnow():
+                # Extend from current expiry
+                user.premium_expires += timedelta(days=payment.months * 30)
+            else:
+                # Start from now
+                user.premium_expires = datetime.utcnow() + timedelta(days=payment.months * 30)
+        
+        db.commit()
+        return True
+    finally:
+        db.close()
+
+
+def get_pending_payments() -> list:
+    """Get all pending payment requests"""
+    db = SessionLocal()
+    try:
+        payments = db.query(Payment).filter(Payment.status == "pending").all()
+        return payments
     finally:
         db.close()
 
@@ -118,11 +200,12 @@ def get_all_users_totals_by_period(days: int = None) -> list:
                 results.append({
                     "username": user.username or user.telegram_id,
                     "USD": usd_total,
-                    "KHR": khr_total,
-                    "total_usd": usd_total + (khr_total / EXCHANGE_RATE)
+                    "KHR": khr_total
                 })
         
-        return sorted(results, key=lambda x: x["total_usd"], reverse=True)
+        # Sort by total USD value (for ranking)
+        results.sort(key=lambda x: x["USD"] + (x["KHR"] / EXCHANGE_RATE), reverse=True)
+        return results
     finally:
         db.close()
 
@@ -160,18 +243,24 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /start command"""
     user = update.effective_user
     db_user = get_or_create_user(user.id, user.username)
-    
+
+    # Check premium status
+    is_premium = check_premium_status(db_user.id)
+    status_text = "✅ Premium" if is_premium else "⚠️ Free"
+
     await update.message.reply_text(
         f"👋 សួស្តី {db_user.username or 'មិត្តភក្តិ'}!\n\n"
-        "🤖 ខ្ញុំជាប៊តសម្រាប់បូកលុយដែលផ្ញើក្នុងក្រុម។\n\n"
+        f"🤖 ខ្ញុំជាប៊តសម្រាប់បូកលុយដែលផ្ញើក្នុងក្រុម។\n\n"
+        f"📊 ស្ថានភាពគណនី: {status_text}\n\n"
         "💱 រូបិយប័ណ្ណ: ដុល្លារ (USD) និង រៀល (KHR)\n\n"
         "📝 វិធីប្រើប្រាស់:\n"
         "• ផ្ញើចំនួនលុយ + រូបិយប័ណ្ណ\n"
         "  ឧទាហរណ៍: 100 USD, 50000 រៀល, $50, 10000៛\n"
         "• ប្រើ /sum ដើម្បីមើលតាមរយៈពេល\n"
         "• ប្រើ /total ដើម្បីមើលលុយសរុបរបស់អ្នក\n"
-        "• ប្រើ /grouptotal ដើម្បីមើលលុយសរុបទាំងអស់\n"
-        "• ប្រើ /leaderboard ដើម្បីមើលចំណាត់ថ្នាក់"
+        "• ប្រើ /grouptotal ដើម្បីមើលលុយសរុបទាំងអស់\n\n"
+        f"💳 តម្លៃសេវា: ${PRICE_PER_MONTH_USD}/ខែ ឬ {PRICE_PER_MONTH_KHR:,}៛/ខែ\n"
+        "ប្រើ /pay ដើម្បីបង់ប្រាក់"
     )
 
 
@@ -259,14 +348,11 @@ async def sum_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     totals = get_user_totals_by_period(db_user.id, days)
     usd = totals["USD"]
     khr = totals["KHR"]
-    total_usd = usd + (khr / EXCHANGE_RATE)
     
     await query.edit_message_text(
         f"📊 លុយសរុបរបស់អ្នក ({label}):\n\n"
-        f"💵 ដុល្លារ (USD): ${usd:,.2f}\n"
-        f"៛ រៀល (KHR): {khr:,.0f} រៀល\n\n"
-        f"💰 សរុបជាដុល្លារ: ${total_usd:,.2f}\n"
-        f"(អត្រាប្តូរ: 1 USD = {EXCHANGE_RATE:,} KHR)"
+        f"$ ដុល្លារ (USD): {usd:,.2f}\n"
+        f"៛ រៀល (KHR): {khr:,.0f} រៀល"
     )
 
 
@@ -278,14 +364,11 @@ async def total_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     usd = totals["USD"]
     khr = totals["KHR"]
-    total_usd = usd + (khr / EXCHANGE_RATE)
     
     await update.message.reply_text(
         f"💰 លុយសរុបរបស់អ្នក (ទាំងអស់):\n\n"
-        f"💵 ដុល្លារ (USD): ${usd:,.2f}\n"
+        f"$ ដុល្លារ (USD): {usd:,.2f}\n"
         f"៛ រៀល (KHR): {khr:,.0f} រៀល\n\n"
-        f"💰 សរុបជាដុល្លារ: ${total_usd:,.2f}\n"
-        f"(អត្រាប្តូរ: 1 USD = {EXCHANGE_RATE:,} KHR)\n\n"
         f"👤 ឈ្មោះ: {db_user.username or user.first_name}\n"
         f"ប្រើ /sum ដើម្បីមើលតាមរយៈពេល"
     )
@@ -297,51 +380,21 @@ async def group_total_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     
     usd = totals["USD"]
     khr = totals["KHR"]
-    total_usd = usd + (khr / EXCHANGE_RATE)
     
     await update.message.reply_text(
         f"💵 លុយសរុបទាំងអស់ក្នុងក្រុម:\n\n"
-        f"💵 ដុល្លារ (USD): ${usd:,.2f}\n"
-        f"៛ រៀល (KHR): {khr:,.0f} រៀល\n\n"
-        f"💰 សរុបជាដុល្លារ: ${total_usd:,.2f}\n"
-        f"(អត្រាប្តូរ: 1 USD = {EXCHANGE_RATE:,} KHR)"
+        f"$ ដុល្លារ (USD): {usd:.1f}\n"
+        f"៛ រៀល (KHR): {khr:.0f}"
     )
 
 
-async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /leaderboard command - Show top contributors"""
-    totals = get_all_users_totals_by_period()
-    
-    if not totals:
-        await update.message.reply_text("📊 មិនទាន់មានទិន្នន័យទេ។")
-        return
-    
-    message = "🏆 ចំណាត់ថ្នាក់អ្នកផ្ញើលុយ (ទាំងអស់):\n\n"
-    for i, data in enumerate(totals[:10], 1):
-        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
-        medal = medals.get(i, f"{i}.")
-        
-        usd = data["USD"]
-        khr = data["KHR"]
-        
-        if khr > 0:
-            message += (
-                f"{medal} {data['username']}\n"
-                f"   💵 ${usd:,.2f} | ៛ {khr:,.0f} រៀល\n"
-            )
-        else:
-            message += f"{medal} {data['username']}: ${usd:,.2f}\n"
-    
-    await update.message.reply_text(message)
-
-
 async def clear_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /clear command - Clear user's transactions"""
+    """Handle /clear command - Clear all user's transactions"""
     user = update.effective_user
     db_user = get_or_create_user(user.id, user.username)
     
     clear_user_transactions(db_user.id)
-    await update.message.reply_text("✅ បានលុបទិន្នន័យលុយរបស់អ្នករួចរាល់។")
+    await update.message.reply_text("✅ បានលុបទិន្នន័យលុយទាំងអស់របស់អ្នករួចរាល់។")
 
 
 async def handle_money_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -352,9 +405,23 @@ async def handle_money_message(update: Update, context: ContextTypes.DEFAULT_TYP
     if update.effective_chat and update.effective_chat.type != "private":
         GROUP_CHAT_ID = update.effective_chat.id
     
-    text = update.message.text.strip()
     user = update.effective_user
     db_user = get_or_create_user(user.id, user.username)
+    
+    # Check premium status
+    if not check_premium_status(db_user.id):
+        keyboard = [[InlineKeyboardButton("💳 បង់ប្រាក់ឥឡូវ", callback_data="pay_now")]]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await update.message.reply_text(
+            "⚠️ គណនីរបស់អ្នកមិនមានសិទ្ធិប្រើប្រាស់ទេ។\n\n"
+            "សូមបង់ប្រាក់ដើម្បីប្រើប្រាស់ Bot:\n"
+            f"💰 តម្លៃ: ${PRICE_PER_MONTH_USD}/ខែ ឬ {PRICE_PER_MONTH_KHR:,}៛/ខែ\n\n"
+            "ប្រើ /pay ដើម្បីបង់ប្រាក់",
+            reply_markup=reply_markup
+        )
+        return
+    
+    text = update.message.text.strip()
     
     # Detect currency
     currency = detect_currency(text)
@@ -385,9 +452,6 @@ async def handle_money_message(update: Update, context: ContextTypes.DEFAULT_TYP
     # Add transaction
     add_transaction(db_user.id, total, currency, description)
     
-    # Get new total
-    totals = get_user_totals_by_period(db_user.id)
-    
     currency_symbol = "$" if currency == "USD" else "៛"
     currency_name = "USD" if currency == "USD" else "KHR"
     
@@ -408,15 +472,199 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "  • 10000៛ ប្រាក់ខែ\n\n"
         "📊 ពាក្យបញ្ជា:\n"
         "  • /start - ចាប់ផ្តើមប្រើប្រាស់\n"
+        "  • /pay - បង់ប្រាក់ប្រចាំខែ\n"
+        "  • /status - ពិនិត្យសិទ្ធិប្រើប្រាស់\n"
         "  • /sum - បូកលុយតាមរយៈពេល (1,3,7,15 ថ្ងៃ, 1ខែ)\n"
         "  • /total - មើលលុយសរុបរបស់អ្នក\n"
         "  • /grouptotal - មើលលុយសរុបក្នុងក្រុម\n"
-        "  • /leaderboard - មើលចំណាត់ថ្នាក់\n"
-        "  • /clear - លុបទិន្នន័យលុយរបស់អ្នក\n"
+        "  • /clear - លុបទិន្នន័យលុយទាំងអស់\n"
         "  • /help - បង្ហាញជំនួយ\n\n"
-        "💱 រូបិយប័ណ្ណ: USD (ដុល្លារ) និង KHR (រៀល)\n"
-        "អត្រាប្តូរ: 1 USD = 4,000 KHR"
+        "💱 រូបិយប័ណ្ណ: USD (ដុល្លារ) និង KHR (រៀល)\n\n"
+        f"💳 តម្លៃសេវា: ${PRICE_PER_MONTH_USD}/ខែ ឬ {PRICE_PER_MONTH_KHR:,}៛/ខែ"
     )
+
+
+async def pay_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /pay command - Show payment options"""
+    user = update.effective_user
+    db_user = get_or_create_user(user.id, user.username)
+    
+    # Check if already premium
+    if check_premium_status(db_user.id):
+        db = SessionLocal()
+        try:
+            user_data = db.query(User).filter(User.id == db_user.id).first()
+            expires = user_data.premium_expires.strftime("%d/%m/%Y %H:%M") if user_data.premium_expires else "N/A"
+            await update.message.reply_text(
+                f"✅ គណនីរបស់អ្នកមានសិទ្ធិប្រើប្រាស់រួចហើយ!\n\n"
+                f"📅 ផុតកំណត់: {expires}"
+            )
+        finally:
+            db.close()
+        return
+    
+    keyboard = [
+        [
+            InlineKeyboardButton("1 ខែ ($5)", callback_data="pay_1_usd"),
+            InlineKeyboardButton("1 ខែ (20,000៛)", callback_data="pay_1_khr"),
+        ],
+        [
+            InlineKeyboardButton("3 ខែ ($15)", callback_data="pay_3_usd"),
+            InlineKeyboardButton("3 ខែ (60,000៛)", callback_data="pay_3_khr"),
+        ],
+        [
+            InlineKeyboardButton("6 ខែ ($25)", callback_data="pay_6_usd"),
+            InlineKeyboardButton("6 ខែ (100,000៛)", callback_data="pay_6_khr"),
+        ],
+        [
+            InlineKeyboardButton("12 ខែ ($40)", callback_data="pay_12_usd"),
+            InlineKeyboardButton("12 ខែ (160,000៛)", callback_data="pay_12_khr"),
+        ],
+    ]
+    
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    await update.message.reply_text(
+        "💳 ជ្រើសរើសកញ្ចប់បង់ប្រាក់:\n\n"
+        f"💰 តម្លៃ: ${PRICE_PER_MONTH_USD}/ខែ ឬ {PRICE_PER_MONTH_KHR:,}៛/ខែ\n\n"
+        "បន្ទាប់ពីបង់ប្រាក់រួច សូមផ្ញើរូបស្លីប ឬលេខប្រតិបត្តិការមក Admin ដើម្បីអនុម័ត។",
+        reply_markup=reply_markup
+    )
+
+
+async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle payment selection callback"""
+    query = update.callback_query
+    await query.answer()
+    
+    user = update.effective_user
+    db_user = get_or_create_user(user.id, user.username)
+    
+    data = query.data  # e.g., "pay_3_usd"
+    parts = data.split("_")
+    months = int(parts[1])
+    currency = parts[2].upper()
+    
+    # Calculate price
+    if currency == "USD":
+        amount = months * PRICE_PER_MONTH_USD
+        currency_symbol = "$"
+    else:
+        amount = months * PRICE_PER_MONTH_KHR
+        currency_symbol = "៛"
+    
+    # Create payment record
+    payment = add_payment(db_user.id, amount, currency, months)
+    
+    # Get admin username for payment
+    admin_username = "Admin"
+    
+    await query.edit_message_text(
+        f"💳 ការទូទាត់របស់អ្នក\n\n"
+        f"📦 កញ្ចប់: {months} ខែ\n"
+        f"💰 ចំនួនទឹកប្រាក់: {currency_symbol}{amount:,.2f}\n"
+        f"🆔 ID: #{payment.id}\n\n"
+        f"សូមផ្ញើរូបស្លីប ឬលេខប្រតិបត្តិការមក @{admin_username}\n\n"
+        f"បន្ទាប់ពី Admin អនុម័ត គណនីរបស់អ្នកនឹងត្រូវបានបើកសិទ្ធិ។"
+    )
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /status command - Check premium status"""
+    user = update.effective_user
+    db_user = get_or_create_user(user.id, user.username)
+    
+    if check_premium_status(db_user.id):
+        db = SessionLocal()
+        try:
+            user_data = db.query(User).filter(User.id == db_user.id).first()
+            expires = user_data.premium_expires.strftime("%d/%m/%Y %H:%M") if user_data.premium_expires else "N/A"
+            await update.message.reply_text(
+                f"✅ គណនីរបស់អ្នកមានសិទ្ធិប្រើប្រាស់!\n\n"
+                f"📅 ផុតកំណត់: {expires}\n\n"
+                f"ប្រើ /pay ដើម្បីបន្តសិទ្ធិ"
+            )
+        finally:
+            db.close()
+    else:
+        keyboard = [[InlineKeyboardButton("💳 បង់ប្រាក់ឥឡូវ", callback_data="pay_now")]]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await update.message.reply_text(
+            "⚠️ គណនីរបស់អ្នកអស់សិទ្ធិប្រើប្រាស់។\n\n"
+            f"💰 តម្លៃ: ${PRICE_PER_MONTH_USD}/ខែ ឬ {PRICE_PER_MONTH_KHR:,}៛/ខែ\n\n"
+            "ប្រើ /pay ដើម្បីបង់ប្រាក់",
+            reply_markup=reply_markup
+        )
+
+
+async def payments_list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /payments command - List pending payments (Admin only)"""
+    user = update.effective_user
+    
+    # Check if admin
+    if user.id not in ADMIN_IDS:
+        await update.message.reply_text("⛔ អ្នកមិនមានសិទ្ធិប្រើពាក្យបញ្ជានេះទេ។")
+        return
+    
+    payments = get_pending_payments()
+    
+    if not payments:
+        await update.message.reply_text("✅ មិនមានការទូទាត់រង់ចាំអនុម័តទេ។")
+        return
+    
+    message = "📋 ការទូទាត់រង់ចាំអនុម័ត:\n\n"
+    for p in payments[:10]:
+        user_db = get_or_create_user(str(p.user_id))
+        currency_symbol = "$" if p.currency == "USD" else "៛"
+        message += (
+            f"🆔 #{p.id}\n"
+            f"👤 {user_db.username or p.user_id}\n"
+            f"💰 {currency_symbol}{p.amount:,.2f} - {p.months} ខែ\n"
+            f"📅 {p.created_at.strftime('%d/%m %H:%M')}\n\n"
+        )
+    
+    message += "\nប្រើ /approve <ID> ដើម្បីអនុម័ត"
+    await update.message.reply_text(message)
+
+
+async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /approve command - Approve payment (Admin only)"""
+    user = update.effective_user
+    
+    # Check if admin
+    if user.id not in ADMIN_IDS:
+        await update.message.reply_text("⛔ អ្នកមិនមានសិទ្ធិប្រើពាក្យបញ្ជានេះទេ។")
+        return
+    
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("ប្រើ: /approve <payment_id>\nឧទាហរណ៍: /approve 123")
+        return
+    
+    payment_id = int(context.args[0])
+    
+    if approve_payment(payment_id, user.id):
+        await update.message.reply_text(f"✅ បានអនុម័តការទូទាត់ #{payment_id} រួចរាល់។")
+        
+        # Notify user
+        db = SessionLocal()
+        try:
+            payment = db.query(Payment).filter(Payment.id == payment_id).first()
+            if payment:
+                user_db = db.query(User).filter(User.id == payment.user_id).first()
+                if user_db:
+                    try:
+                        await context.bot.send_message(
+                            chat_id=user_db.telegram_id,
+                            text=f"✅ ការទូទាត់ #{payment_id} ត្រូវបានអនុម័ត!\n\n"
+                                 f"🎉 គណនីរបស់អ្នកមានសិទ្ធិប្រើប្រាស់ហើយ។\n"
+                                 f"ប្រើ /status ដើម្បីពិនិត្យសិទ្ធិ។"
+                        )
+                    except:
+                        pass
+        finally:
+            db.close()
+    else:
+        await update.message.reply_text(f"❌ មិនមានការទូទាត់ #{payment_id} ទេ។")
 
 
 async def daily_summary(context: ContextTypes.DEFAULT_TYPE):
@@ -447,7 +695,6 @@ async def daily_summary(context: ContextTypes.DEFAULT_TYPE):
         # Calculate totals by currency
         usd_total = sum(t.amount for t in transactions if t.currency == "USD")
         khr_total = sum(t.amount for t in transactions if t.currency == "KHR")
-        total_usd = usd_total + (khr_total / EXCHANGE_RATE)
         
         # Build message
         message = (
@@ -455,9 +702,7 @@ async def daily_summary(context: ContextTypes.DEFAULT_TYPE):
             f"📅 {today_start.strftime('%d/%m/%Y')}\n\n"
             f"💰 លុយសរុប:\n"
             f"     💵 - {usd_total:,.1f} $ \\ USD\n"
-            f"     💵 - {khr_total:,.0f} ៛ \\ KHR\n\n"
-            f"🥇 សរុប: ${total_usd:,.1f}\n"
-            f"(អត្រាប្តូរ: 1 USD = {EXCHANGE_RATE:,} KHR)"
+            f"     💵 - {khr_total:,.0f} ៛ \\ KHR\n"
         )
         
         await context.bot.send_message(chat_id=chat_id, text=message)
@@ -474,14 +719,18 @@ async def async_main():
     
     # Add handlers
     app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("pay", pay_command))
+    app.add_handler(CommandHandler("status", status_command))
+    app.add_handler(CommandHandler("payments", payments_list_command))
+    app.add_handler(CommandHandler("approve", approve_command))
     app.add_handler(CommandHandler("sum", sum_command))
     app.add_handler(CommandHandler("total", total_command))
     app.add_handler(CommandHandler("grouptotal", group_total_command))
-    app.add_handler(CommandHandler("leaderboard", leaderboard_command))
     app.add_handler(CommandHandler("clear", clear_command))
     app.add_handler(CommandHandler("help", help_command))
     
-    # Add callback handler for sum period selection
+    # Add callback handler for payment and sum period selection
+    app.add_handler(CallbackQueryHandler(pay_callback, pattern="^pay_"))
     app.add_handler(CallbackQueryHandler(sum_callback, pattern="^sum_"))
     
     # Handle money messages (text messages with numbers)

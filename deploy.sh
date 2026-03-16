@@ -27,10 +27,11 @@ fi
 # Activate virtual environment
 source venv/bin/activate
 
-# Install dependencies
+# Install dependencies (including job-queue)
 echo "📦 Installing dependencies..."
 pip install --upgrade pip
 pip install -r requirements.txt
+pip install "python-telegram-bot[job-queue]"
 
 # Check .env file
 if [ ! -f ".env" ]; then
